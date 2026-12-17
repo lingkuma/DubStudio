@@ -19,6 +19,7 @@ import {
 } from "./model";
 import { getMedia, putMedia } from "./storage";
 import { selectExportEncoding } from "./exportEncoding";
+import { exportTiming, VideoRange } from "./videoRange";
 let ctx: AudioContext | undefined;
 export function audioContext() {
   return (ctx ??= new AudioContext({ sampleRate: 48000 }));
@@ -363,6 +364,7 @@ export async function renderVideo(
   signal?: AbortSignal,
 ) {
   if (!p.videos.length) throw new Error("请先导入视频");
+  const { maxTime, singleFrame } = exportTiming(duration(p), p.fps);
   const encoding = await selectExportEncoding(p.width, p.height, p.fps);
   const com = new Combinator({
       width: p.width,
@@ -382,24 +384,15 @@ export async function renderVideo(
     onProgress(0.08);
     for (const c of p.videos) {
       check();
-      let clip = new MP4Clip((await getMedia(c.assetId)).stream(), {
-        audio: false,
-      });
+      const clip = new VideoRange(
+        new MP4Clip((await getMedia(c.assetId)).stream(), { audio: false }),
+        c.in,
+        c.out,
+      );
       owned.push(clip);
       await clip.ready;
-      if (c.in > 0.0001) {
-        const parts = await clip.split(c.in * 1e6);
-        owned.push(...parts);
-        clip = parts[1];
-      }
-      const len = c.out - c.in;
-      if (len * 1e6 < clip.meta.duration - 100) {
-        const parts = await clip.split(len * 1e6);
-        owned.push(...parts);
-        clip = parts[0];
-      }
       const sprite = new OffscreenSprite(clip);
-      sprite.time = { offset: c.start * 1e6, duration: len * 1e6 };
+      sprite.time = { offset: c.start * 1e6, duration: clip.meta.duration };
       const scale = Math.min(
         p.width / clip.meta.width,
         p.height / clip.meta.height,
@@ -417,7 +410,12 @@ export async function renderVideo(
     owned.push(ac);
     await ac.ready;
     const as = new OffscreenSprite(ac);
-    as.time = { offset: 0, duration: duration(p) * 1e6 };
+    // AudioClip.tick(0) returns no PCM. For a single frame, read through
+    // the final audio sample on the only tick so WebAV can mux the MP4.
+    as.time = {
+      offset: singleFrame ? 1 - ac.meta.duration : 0,
+      duration: duration(p) * 1e6,
+    };
     await com.addSprite(as);
     if (p.subtitles) {
       const caption = new CaptionClip(p);
@@ -430,10 +428,9 @@ export async function renderVideo(
     const abort = () => com.destroy();
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const blob = await new Response(
-        com.output({ maxTime: duration(p) * 1e6 }),
-      ).blob();
+      const blob = await new Response(com.output({ maxTime })).blob();
       check();
+      if (!blob.size) throw new Error("导出结果为空，请检查视频片段时长");
       onProgress(1);
       return new Blob([blob], { type: "video/mp4" });
     } finally {
